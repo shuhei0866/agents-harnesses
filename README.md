@@ -8,6 +8,7 @@ AI コーディングエージェント（Claude Code / Codex）の生産性を�
 agents-harnesses/
 ├── packs/
 │   ├── git-safety/               # Git事故防止の導入パック
+│   ├── human-output/             # 人間向け返答のコンテキスト境界注入とGemini UIモック先行委譲
 │   ├── research-review/          # X/Web調査の依頼・証拠・レビュー契約とGrok Webhook
 │   └── exploration-budget/       # 探索セッションに時間予算・台帳・境界フックを与えるパック
 ├── mcp/
