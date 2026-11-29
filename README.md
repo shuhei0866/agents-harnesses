@@ -65,6 +65,19 @@ force push、merge済みPR branchへのpush、`.worktrees/`の再帰削除は遮
 詳しい前提条件、モード、アンインストール方法は
 [Git Safety Pack README](packs/git-safety/README.md) を参照してください。
 
+## Human Output Pack — チャット返答とUIの「内部構造そのまま出力」を防ぐ
+
+コーディング特化エージェントは、テスト通過率を最大化する訓練（1対1写像の優先）と直前に読んだコード文脈への引きずりにより、人間には見えていない変数名・設定キーのまま話し始めたり、APIの全フィールドを定義順に並べた「デバッグ用管理画面」を作ったりしがちです。
+
+エージェントが読む内部ファイル（`AGENTS.md` 等）の圧縮表現は保ったまま、人間に返す境界でのみ①発話直前のコンテキスト境界フック注入と、②4項目ブリーフに翻訳した Gemini への単体HTMLモック先行委譲（および自力実装時の非可逆圧縮ルール）を導入します。
+
+```bash
+python3 packs/human-output/install.py
+python3 packs/human-output/install.py --apply
+```
+
+設計の前提とオプションは [Human Output Pack README](packs/human-output/README.md) を参照してください。
+
 ## Exploration Budget Pack — ゴールの代わりに時間予算と方針を渡す
 
 探索型のセッション（ゴールを固定すると早期に収束してしまう作業）に、時間予算と人が書いた方針を渡し、
