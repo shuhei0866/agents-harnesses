@@ -181,7 +181,7 @@ class GeminiUiMockTests(unittest.TestCase):
             refused = ui_mock.generate_mockup("画面", 60, output_path=sym)
             self.assertEqual((refused["status"], refused["reason"]), ("failed", "output_symlink_refused"))
 
-    def test_supervise_kills_process_group_on_timeout(self):
+    def test_supervise_kills_process_group_on_timeout_and_large_stdin(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             pid_file = tmp_path / "child.pid"
@@ -190,18 +190,44 @@ class GeminiUiMockTests(unittest.TestCase):
                 "import pathlib, subprocess, sys, time\n"
                 "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+                "sys.stdout.write('ready\\n')\n"
+                "sys.stdout.flush()\n"
                 "time.sleep(60)\n",
                 encoding="utf-8",
             )
-            _, _, _, timed_out = ui_mock.supervise_bytes([sys.executable, str(helper)], b"hi", 1, cwd=str(tmp_path))
+            t0 = time.monotonic()
+            _, _, _, timed_out = ui_mock.supervise_bytes(
+                [sys.executable, str(helper)],
+                b"x" * (2 * 1024 * 1024),
+                0.8,
+                cwd=str(tmp_path),
+            )
+            elapsed = time.monotonic() - t0
             self.assertTrue(timed_out)
+            self.assertLess(elapsed, 8.0)
+            self.assertTrue(pid_file.exists())
+            child_pid = int(pid_file.read_text(encoding="utf-8"))
+            gone = False
             deadline = time.monotonic() + 3.0
-            while not pid_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if pid_file.exists():
-                child_pid = int(pid_file.read_text(encoding="utf-8"))
-                with self.assertRaises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                try:
                     os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    gone = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(gone)
+
+    def test_explicit_guidelines_file_beats_git_env_var(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            (repo / ".git").mkdir(parents=True)
+            explicit_file = tmp_path / "explicit.md"
+            explicit_file.write_text("# 明示指定のUI指針", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HUMAN_OUTPUT_UI_GUIDELINES_GIT": f"{repo}:HEAD:ignored.md"}):
+                loaded = ui_mock.load_guidelines(guidelines_file=explicit_file)
+            self.assertEqual(loaded, "# 明示指定のUI指針")
 
 
 class InstallerTests(unittest.TestCase):
@@ -233,10 +259,20 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("human-output:instructions", (user_home / ".claude/CLAUDE.md").read_text(encoding="utf-8"))
             self.assertFalse((user_home / ".local/bin/human-context-hook").exists())
 
-            # 2. Apply twice is idempotent and preserves existing hooks/settings
+            # 2. Apply twice creates two unique backup directories and preserves original snapshot
+            backups_created = []
             for _ in range(2):
-                rc_app = installer.main(["--user-home", str(user_home), "--home", str(pack_home), "--apply"])
+                out_buf = io.StringIO()
+                with mock.patch.object(installer.sys, "stdout", out_buf):
+                    rc_app = installer.main(["--user-home", str(user_home), "--home", str(pack_home), "--apply"])
                 self.assertEqual(rc_app, 0)
+                backups_created.append(Path(json.loads(out_buf.getvalue())["backup_dir"]))
+
+            self.assertNotEqual(backups_created[0], backups_created[1])
+            self.assertEqual(
+                (backups_created[0] / "claude_CLAUDE.md").read_text(encoding="utf-8"),
+                "# Existing Claude Rules\n",
+            )
 
             claude_md = (user_home / ".claude/CLAUDE.md").read_text(encoding="utf-8")
             self.assertEqual(claude_md.count(installer.MARKER_BEGIN), 1)
@@ -262,6 +298,27 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(ups_after, ["existing-hook.sh"])
             self.assertFalse((user_home / ".local/bin/human-context-hook").exists())
             self.assertFalse((user_home / ".claude/skills/ui-by-gemini").exists())
+
+    def test_uninstall_preserves_unowned_skills_when_installed_with_no_ui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user_home = Path(tmp) / "user"
+            pack_home = Path(tmp) / "state"
+            custom_skill = user_home / ".claude/skills/ui-by-gemini/SKILL.md"
+            custom_extra = user_home / ".claude/skills/ui-by-gemini/notes.txt"
+            custom_skill.parent.mkdir(parents=True)
+            custom_skill.write_text("# User Custom Skill\n", encoding="utf-8")
+            custom_extra.write_text("keep me\n", encoding="utf-8")
+
+            rc_app = installer.main(
+                ["--user-home", str(user_home), "--home", str(pack_home), "--no-ui-delegation", "--apply"]
+            )
+            self.assertEqual(rc_app, 0)
+            self.assertFalse((user_home / ".local/bin/gemini-ui-mock").exists())
+
+            rc_un = installer.main(["--user-home", str(user_home), "--home", str(pack_home), "--uninstall", "--apply"])
+            self.assertEqual(rc_un, 0)
+            self.assertEqual(custom_skill.read_text(encoding="utf-8"), "# User Custom Skill\n")
+            self.assertEqual(custom_extra.read_text(encoding="utf-8"), "keep me\n")
 
 
 if __name__ == "__main__":

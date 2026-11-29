@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -102,41 +103,60 @@ def resolve_backend(preferred: str = "auto") -> tuple[str, str] | tuple[None, No
     return (None, None)
 
 
+def _load_git_guideline(git_spec: str) -> str:
+    if ":" not in git_spec:
+        return ""
+    repo_part, ref_expr = git_spec.split(":", 1)
+    repo_path = Path(repo_part).expanduser()
+    if (repo_path / ".git").exists() and ref_expr:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_path), "show", ref_expr],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def _load_file_guideline(candidate: Path) -> str:
+    expanded = candidate.expanduser()
+    if expanded.is_file():
+        try:
+            return expanded.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    return ""
+
+
 def load_guidelines(
     *,
     guidelines_file: Path | None = None,
     guidelines_git: str | None = None,
 ) -> str:
-    git_spec = guidelines_git or os.environ.get("HUMAN_OUTPUT_UI_GUIDELINES_GIT", "").strip()
-    if git_spec and ":" in git_spec:
-        repo_part, ref_expr = git_spec.split(":", 1)
-        repo_path = Path(repo_part).expanduser()
-        if (repo_path / ".git").exists() and ref_expr:
-            try:
-                proc = subprocess.run(
-                    ["git", "-C", str(repo_path), "show", ref_expr],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    return proc.stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-    file_candidate = guidelines_file
-    if file_candidate is None:
-        env_file = os.environ.get("HUMAN_OUTPUT_UI_GUIDELINES_FILE", "").strip()
-        if env_file:
-            file_candidate = Path(env_file)
-    if file_candidate is not None:
-        expanded = file_candidate.expanduser()
-        if expanded.is_file():
-            try:
-                return expanded.read_text(encoding="utf-8").strip()
-            except OSError:
-                pass
+    if guidelines_git:
+        loaded = _load_git_guideline(guidelines_git)
+        if loaded:
+            return loaded
+    if guidelines_file is not None:
+        loaded = _load_file_guideline(guidelines_file)
+        if loaded:
+            return loaded
+    env_git = os.environ.get("HUMAN_OUTPUT_UI_GUIDELINES_GIT", "").strip()
+    if env_git:
+        loaded = _load_git_guideline(env_git)
+        if loaded:
+            return loaded
+    env_file = os.environ.get("HUMAN_OUTPUT_UI_GUIDELINES_FILE", "").strip()
+    if env_file:
+        loaded = _load_file_guideline(Path(env_file))
+        if loaded:
+            return loaded
     return ""
 
 
@@ -394,10 +414,11 @@ def cleanup_agy_conversation(agy_bin: str, conversation_id: str | None) -> None:
 def supervise_bytes(
     command: list[str],
     stdin_bytes: bytes,
-    timeout_sec: int,
+    timeout_sec: float,
     *,
     cwd: str,
 ) -> tuple[bytes, int | None, str, bool]:
+    deadline = time.monotonic() + timeout_sec
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -407,12 +428,27 @@ def supervise_bytes(
         start_new_session=True,
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stdin_pipe = proc.stdin
 
-    try:
-        proc.stdin.write(stdin_bytes)
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
+    def _feed_stdin() -> None:
+        try:
+            view = memoryview(stdin_bytes)
+            offset = 0
+            while offset < len(view):
+                written = os.write(stdin_pipe.fileno(), view[offset : offset + 65536])
+                if written <= 0:
+                    break
+                offset += written
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stdin_pipe.close()
+            except OSError:
+                pass
+
+    writer = threading.Thread(target=_feed_stdin, daemon=True)
+    writer.start()
 
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
@@ -421,7 +457,6 @@ def supervise_bytes(
     stdout_total = 0
     stderr_chunks: list[bytes] = []
     stderr_total = 0
-    deadline = time.monotonic() + timeout_sec
     timed_out = False
 
     try:
@@ -447,11 +482,17 @@ def supervise_bytes(
                         stderr_chunks.append(keep)
                         stderr_total += len(keep)
         if not timed_out:
-            proc.wait(timeout=5)
+            wait_rem = max(0.05, deadline - time.monotonic())
+            proc.wait(timeout=wait_rem)
     except subprocess.TimeoutExpired:
         timed_out = True
         terminate_group(proc)
     finally:
+        try:
+            stdin_pipe.close()
+        except OSError:
+            pass
+        writer.join(timeout=1.0)
         sel.close()
         proc.stdout.close()
         proc.stderr.close()
@@ -485,8 +526,12 @@ def write_html_output(output_path: Path, html: str) -> None:
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-    os.chmod(tmp_path, 0o644)
-    os.replace(tmp_path, output_path)
+    try:
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def run_backend_turn(

@@ -31,7 +31,7 @@ description: 新しい画面、レイアウト変更、情報配置の見直し�
 必ず以下の**4項目**に翻訳して標準入力（quoted heredoc）から渡す。
 
 ```sh
-~/.local/bin/gemini-ui-mock --output <出力先.html> <<'BRIEF'
+~/.local/bin/gemini-ui-mock --output ./ui-mock.html <<'BRIEF'
 1. 利用者と最初の判断:
    （誰がこの画面を開き、最初の3秒で何を判断・比較したいか）
 
@@ -52,7 +52,7 @@ BRIEF
 
 - 利用者のフィードバックを受けてモックを手直しするときは、返却された `conversation_id` を使って同じ会話へ差分指示を送る：
   ```sh
-  ~/.local/bin/gemini-ui-mock --resume <conversation_id> --output <出力先.html> <<'BRIEF'
+  ~/.local/bin/gemini-ui-mock --resume "$CONVERSATION_ID" --output ./ui-mock.html <<'BRIEF'
   （具体的な変更指示と理由）
   BRIEF
   ```

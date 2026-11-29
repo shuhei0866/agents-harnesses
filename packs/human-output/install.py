@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import sys
 import tempfile
 import time
@@ -25,6 +24,27 @@ INSTRUCTION_BODY_WITH_UI = """## 人間への出力境界とUI委譲
 
 INSTRUCTION_BODY_CONTEXT_ONLY = """## 人間への出力境界
 - ツール実行で読んだコード・設定・ログは人間には1文字も見えていない。内部ファイルや作業メモは圧縮してよいが、人間への返答・報告・相談・承認依頼では次を守る：(1)前置きを省き冒頭2〜3文で「結論（全体数値と規模）・根本原因・推奨方針」を平易に言い切る、(2)「このディレクトリ/このケース」等の未共有の指示語や設定キー・変数名・CLIフラグ・頼まれていないコマンド列・生パスリンクは出さず（識別子が不可欠な場合も「平易な説明（`設定名`）」の順で最大1〜2個）、逆に現実の数値（全体と内訳・期限・制限秒数・別候補）と「素朴に動かすと何が壊れるか／復元不能になるか」の副作用は落とさず書く、(3)相談・確認は結果の差で比較して推奨1案を示し末尾に本人が即答できる運用上の問いを1文置き、調査報告でも末尾に本筋の直し方の優先順位を2文添える、(4)表と本文で同じ数値を繰り返さず通常の報告・相談は550〜800字目安に引き締め、未確認の留保は1〜2文に畳む。"""
+
+SKILL_REL_PATHS = (
+    ".claude/skills/ui-by-gemini/SKILL.md",
+    ".agents/skills/ui-by-gemini/SKILL.md",
+    ".codex/skills/ui-by-gemini/SKILL.md",
+)
+
+
+def ensure_private_dir(path: Path) -> None:
+    existed = path.exists()
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not existed:
+        os.chmod(path, 0o700)
+
+
+def make_unique_backup_dir(home: Path, prefix: str) -> Path:
+    backups_root = home / "backups"
+    ensure_private_dir(backups_root)
+    created = Path(tempfile.mkdtemp(prefix=f"{prefix}-", dir=str(backups_root)))
+    os.chmod(created, 0o700)
+    return created
 
 
 def atomic_write(path: Path, raw: bytes, mode: int = 0o600) -> None:
@@ -45,8 +65,14 @@ def atomic_write(path: Path, raw: bytes, mode: int = 0o600) -> None:
 
 
 def is_our_hook(handler: dict) -> bool:
-    cmd = str(handler.get("command", ""))
-    return "human-context-hook" in cmd or "human_context_hook.py" in cmd
+    cmd = str(handler.get("command", "")).strip()
+    if not cmd:
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    return any(Path(tok).name in ("human-context-hook", "human_context_hook.py") for tok in tokens)
 
 
 def merge_user_prompt_hook(data: dict, command: str, *, codex: bool) -> dict:
@@ -127,6 +153,8 @@ def remove_instruction_block(text: str) -> str:
         raise ValueError("instruction markers invalid")
     start = text.index(MARKER_BEGIN)
     end = text.index(MARKER_END) + len(MARKER_END)
+    if end < start:
+        raise ValueError("instruction markers inverted")
     before = text[:start].rstrip()
     after = text[end:].lstrip("\n")
     if before and after:
@@ -177,20 +205,72 @@ def default_pack_home(user_home: Path) -> Path:
     return base / "agents-harnesses/human-output"
 
 
-def run_uninstall(home: Path, user_home: Path, *, apply: bool) -> int:
+def load_existing_profile(home: Path) -> dict:
+    profile_path = home / "profile.json"
+    if not profile_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(profile_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def is_pack_created_file(path: Path, pack_skill_bytes: bytes) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if path.name in ("human-context-hook", "gemini-ui-mock"):
+        text = raw.decode("utf-8", errors="ignore")
+        return "human_context_hook.py" in text or "gemini_ui_mock.py" in text
+    if path.name == "SKILL.md":
+        return raw == pack_skill_bytes
+    return False
+
+
+def resolve_owned_removals(home: Path, user_home: Path, pack_skill_bytes: bytes) -> list[Path]:
+    prev = load_existing_profile(home)
+    recorded = prev.get("owned_paths")
+    if isinstance(recorded, list):
+        return [Path(p) for p in recorded if isinstance(p, str)]
+    candidates = [
+        user_home / ".local/bin/human-context-hook",
+        user_home / ".local/bin/gemini-ui-mock",
+        *[user_home / rel for rel in SKILL_REL_PATHS],
+    ]
+    if prev:
+        if not prev.get("with_ui_delegation", True):
+            candidates = [user_home / ".local/bin/human-context-hook"]
+        return [p for p in candidates if is_pack_created_file(p, pack_skill_bytes)]
+    return [p for p in candidates if is_pack_created_file(p, pack_skill_bytes)]
+
+
+def remove_owned_files(paths: list[Path], user_home: Path) -> None:
+    skill_dirs = {user_home / Path(rel).parent for rel in SKILL_REL_PATHS}
+    for item in paths:
+        if item.is_symlink() or item.is_file():
+            item.unlink(missing_ok=True)
+    for skill_dir in skill_dirs:
+        if skill_dir.is_dir() and not skill_dir.is_symlink():
+            try:
+                skill_dir.rmdir()
+            except OSError:
+                pass
+
+
+def run_uninstall(home: Path, user_home: Path, pack_skill_bytes: bytes, *, apply: bool) -> int:
     targets = [
         user_home / ".codex/hooks.json",
         user_home / ".claude/settings.json",
         user_home / ".codex/AGENTS.md",
         user_home / ".claude/CLAUDE.md",
     ]
-    removals = [
-        user_home / ".local/bin/human-context-hook",
-        user_home / ".local/bin/gemini-ui-mock",
-        user_home / ".claude/skills/ui-by-gemini",
-        user_home / ".agents/skills/ui-by-gemini",
-        user_home / ".codex/skills/ui-by-gemini",
-    ]
+    removals = resolve_owned_removals(home, user_home, pack_skill_bytes)
+    profile_path = home / "profile.json"
+
     if not apply:
         print(
             json.dumps(
@@ -205,9 +285,7 @@ def run_uninstall(home: Path, user_home: Path, *, apply: bool) -> int:
         return 0
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_dir = home / "backups" / f"uninstall-{stamp}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(backup_dir, 0o700)
+    backup_dir = make_unique_backup_dir(home, f"uninstall-{stamp}")
 
     for path in targets:
         if not path.exists():
@@ -215,7 +293,8 @@ def run_uninstall(home: Path, user_home: Path, *, apply: bool) -> int:
         if path.is_symlink():
             raise ValueError(f"refusing symlink config: {path}")
         raw = path.read_bytes()
-        atomic_write(backup_dir / path.name, raw, 0o600)
+        safe_name = str(path.relative_to(user_home)).lstrip(".").replace("/", "_")
+        atomic_write(backup_dir / safe_name, raw, 0o600)
         if path.suffix == ".json":
             updated = remove_user_prompt_hook(json.loads(raw.decode("utf-8")))
             atomic_write(path, (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), path.stat().st_mode & 0o777)
@@ -223,11 +302,9 @@ def run_uninstall(home: Path, user_home: Path, *, apply: bool) -> int:
             updated_text = remove_instruction_block(raw.decode("utf-8"))
             atomic_write(path, updated_text.encode("utf-8"), path.stat().st_mode & 0o777)
 
-    for item in removals:
-        if item.is_symlink() or item.is_file():
-            item.unlink()
-        elif item.is_dir():
-            shutil.rmtree(item)
+    remove_owned_files(removals, user_home)
+    if profile_path.is_file() and not profile_path.is_symlink():
+        profile_path.unlink(missing_ok=True)
 
     print(json.dumps({"status": "uninstalled", "backup_dir": str(backup_dir)}, ensure_ascii=False))
     return 0
@@ -246,33 +323,51 @@ def main(argv: list[str] | None = None) -> int:
 
     user_home = args.user_home.expanduser().resolve()
     home = (args.home.expanduser().resolve() if args.home else default_pack_home(user_home))
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(home, 0o700)
-
-    if args.uninstall:
-        return run_uninstall(home, user_home, apply=args.apply)
-
-    with_ui = not args.no_ui_delegation
     source = Path(__file__).resolve().parent
     source_files = {
         "human_context_hook.py": (source / "human_context_hook.py").read_bytes(),
         "gemini_ui_mock.py": (source / "gemini_ui_mock.py").read_bytes(),
         "skills/ui-by-gemini/SKILL.md": (source / "skills/ui-by-gemini/SKILL.md").read_bytes(),
     }
+
+    if args.uninstall:
+        return run_uninstall(home, user_home, source_files["skills/ui-by-gemini/SKILL.md"], apply=args.apply)
+
+    with_ui = not args.no_ui_delegation
     version = hashlib.sha256(b"".join(source_files.values())).hexdigest()[:16]
     release_dir = home / "releases" / version
 
+    prev_profile = load_existing_profile(home)
+    prev_owned = set(prev_profile.get("owned_paths", [])) if isinstance(prev_profile.get("owned_paths"), list) else set()
+
+    hook_bin_path = user_home / ".local/bin/human-context-hook"
+    mock_bin_path = user_home / ".local/bin/gemini-ui-mock"
+    managed_candidates = [hook_bin_path]
+    if with_ui:
+        managed_candidates.append(mock_bin_path)
+        managed_candidates.extend(user_home / rel for rel in SKILL_REL_PATHS)
+
+    owned_paths: list[str] = []
+    for cand in managed_candidates:
+        cand_str = str(cand)
+        if not cand.exists() or cand_str in prev_owned or is_pack_created_file(cand, source_files["skills/ui-by-gemini/SKILL.md"]):
+            owned_paths.append(cand_str)
+
+    stale_owned_ui = [
+        Path(p)
+        for p in prev_owned
+        if not with_ui and Path(p) != hook_bin_path
+    ]
+
     guidelines_file_str = str(args.guidelines_file.expanduser().resolve()) if args.guidelines_file else None
     profile = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source_release": version,
         "with_ui_delegation": with_ui,
         "guidelines_git": args.guidelines_git,
         "guidelines_file": guidelines_file_str,
+        "owned_paths": owned_paths,
     }
-
-    hook_bin_path = user_home / ".local/bin/human-context-hook"
-    mock_bin_path = user_home / ".local/bin/gemini-ui-mock"
 
     destinations: dict[Path, tuple[bytes, int]] = {
         home / "profile.json": ((json.dumps(profile, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), 0o600),
@@ -288,19 +383,17 @@ def main(argv: list[str] | None = None) -> int:
             ),
             0o755,
         )
-        for rel in (
-            ".claude/skills/ui-by-gemini/SKILL.md",
-            ".agents/skills/ui-by-gemini/SKILL.md",
-            ".codex/skills/ui-by-gemini/SKILL.md",
-        ):
-            destinations[user_home / rel] = (source_files["skills/ui-by-gemini/SKILL.md"], 0o644)
+        for rel in SKILL_REL_PATHS:
+            dst_skill = user_home / rel
+            if str(dst_skill) in owned_paths:
+                destinations[dst_skill] = (source_files["skills/ui-by-gemini/SKILL.md"], 0o644)
 
     for codex, rel in ((True, ".codex/hooks.json"), (False, ".claude/settings.json")):
         cfg_path = user_home / rel
         if cfg_path.is_symlink():
             raise ValueError(f"hook config is symlink: {cfg_path}")
         existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-        cmd_str = str(hook_bin_path) if codex else "~/.local/bin/human-context-hook"
+        cmd_str = shlex.quote(str(hook_bin_path)) if codex else "~/.local/bin/human-context-hook"
         merged = merge_user_prompt_hook(existing, cmd_str, codex=codex)
         mode = (cfg_path.stat().st_mode & 0o777) if cfg_path.exists() else 0o600
         destinations[cfg_path] = ((json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode)
@@ -318,13 +411,15 @@ def main(argv: list[str] | None = None) -> int:
         if dst_path.is_symlink():
             raise ValueError(f"destination symlink refused: {dst_path}")
 
+    ensure_private_dir(home)
     prepared_dir = home / "prepared" / version
-    prepared_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(prepared_dir)
     plan = {
         "version": version,
         "applied": False,
         "codex_hook_trust_required": True,
         "destinations": [str(p) for p in destinations],
+        "remove_stale_owned": [str(p) for p in stale_owned_ui],
         "profile": profile,
     }
     atomic_write(prepared_dir / "plan.json", (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), 0o600)
@@ -341,9 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         atomic_write(rel_target, raw_bytes, mode)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_dir = home / "backups" / f"{stamp}-{version[:8]}"
-    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(backup_dir, 0o700)
+    backup_dir = make_unique_backup_dir(home, f"{stamp}-{version[:8]}")
     for rel in (".codex/hooks.json", ".claude/settings.json", ".codex/AGENTS.md", ".claude/CLAUDE.md"):
         src_cfg = user_home / rel
         if src_cfg.exists():
@@ -352,6 +445,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for dst_path, (raw_bytes, mode) in destinations.items():
         atomic_write(dst_path, raw_bytes, mode)
+
+    if stale_owned_ui:
+        remove_owned_files(stale_owned_ui, user_home)
 
     plan["applied"] = True
     plan["backup_dir"] = str(backup_dir)
