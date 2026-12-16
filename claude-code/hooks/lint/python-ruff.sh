@@ -32,7 +32,9 @@ if [[ -z "$RUFF" ]]; then
   exit 0
 fi
 
-OUTPUT=$("$RUFF" check "$FILE_PATH" 2>&1)
+# concise 形式 (違反ごとに1行、ソース行なし) を使う。既定の full 形式は違反した
+# 行のソースまで出すため、秘密値を代入した行が会話に入ることがある。
+OUTPUT=$("$RUFF" check --output-format concise "$FILE_PATH" 2>&1)
 RC=$?
 
 if [[ $RC -ne 0 ]]; then
