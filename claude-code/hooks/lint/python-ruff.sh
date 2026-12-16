@@ -40,7 +40,7 @@ if [[ $RC -ne 0 ]]; then
   FILE_PATH="$FILE_PATH" OUTPUT="$OUTPUT" python3 -c "
 import json, os
 msg = '⚠️ ruff check found issues in ' + os.environ['FILE_PATH'] + ':\n' + os.environ['OUTPUT']
-print(json.dumps({'hookSpecificOutput': {'additionalContext': msg}}))
+print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': msg}}))
 "
 fi
 
